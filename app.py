@@ -1,27 +1,47 @@
-from flask import Flask, request, redirect, url_for, render_template_string
-import sqlite3
+import os
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from flask import Flask, request, redirect, render_template_string
 from sklearn.tree import DecisionTreeClassifier
 
 app = Flask(__name__)
 
-DB_NAME = "students.db"
-
 
 # ---------------- DATABASE ----------------
 
+class Database:
+    def __init__(self):
+        self.conn = psycopg2.connect(
+            os.environ["DATABASE_URL"],
+            cursor_factory=RealDictCursor
+        )
+
+    def execute(self, query, params=None):
+        cursor = self.conn.cursor()
+        query = query.replace("?", "%s")
+        cursor.execute(query, params or ())
+        return cursor
+
+    def commit(self):
+        self.conn.commit()
+
+    def rollback(self):
+        self.conn.rollback()
+
+    def close(self):
+        self.conn.close()
+
+
 def get_db():
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return Database()
 
 
 def create_tables():
     conn = get_db()
-    cur = conn.cursor()
 
-    cur.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS students (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             name TEXT NOT NULL,
             usn TEXT UNIQUE NOT NULL,
             email TEXT,
@@ -30,46 +50,30 @@ def create_tables():
         )
     """)
 
-    cur.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS marks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             usn TEXT NOT NULL,
             subject TEXT NOT NULL,
             marks INTEGER NOT NULL
         )
     """)
 
-    cur.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS attendance (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             usn TEXT NOT NULL,
             subject TEXT NOT NULL,
             attendance INTEGER NOT NULL
         )
     """)
 
-    columns = [
-        row["name"]
-        for row in conn.execute(
-            "PRAGMA table_info(attendance)"
-        ).fetchall()
-    ]
-
-    if "subject" not in columns:
-        cur.execute(
-            "ALTER TABLE attendance ADD COLUMN subject TEXT"
-        )
-
-    if "attendance" not in columns:
-        cur.execute(
-            "ALTER TABLE attendance ADD COLUMN attendance INTEGER"
-        )
-
     conn.commit()
     conn.close()
 
 
 create_tables()
+
 
 # ---------------- COMMON DESIGN ----------------
 
@@ -81,9 +85,7 @@ PAGE = """
     <meta name="viewport" content="width=device-width, initial-scale=1">
 
     <style>
-        * {
-            box-sizing: border-box;
-        }
+        * { box-sizing: border-box; }
 
         body {
             font-family: Arial, sans-serif;
@@ -113,9 +115,7 @@ PAGE = """
             margin-bottom: 20px;
         }
 
-        p {
-            line-height: 1.6;
-        }
+        p { line-height: 1.6; }
 
         .nav {
             display: flex;
@@ -134,9 +134,7 @@ PAGE = """
             font-size: 14px;
         }
 
-        .nav a:hover {
-            background: #2867a8;
-        }
+        .nav a:hover { background: #2867a8; }
 
         hr {
             border: 0;
@@ -184,9 +182,7 @@ PAGE = """
             cursor: pointer;
         }
 
-        button:hover {
-            background: #2867a8;
-        }
+        button:hover { background: #2867a8; }
 
         table {
             width: 100%;
@@ -208,9 +204,7 @@ PAGE = """
             color: white;
         }
 
-        tr:nth-child(even) {
-            background: #f3f7fc;
-        }
+        tr:nth-child(even) { background: #f3f7fc; }
 
         .container > a {
             display: inline-block;
@@ -236,26 +230,16 @@ PAGE = """
         }
 
         @media (max-width: 600px) {
-            .container {
-                padding: 18px;
-            }
-
-            h1 {
-                font-size: 23px;
-            }
+            .container { padding: 18px; }
+            h1 { font-size: 23px; }
 
             .container > h3 {
                 width: 100%;
                 margin: 8px 0;
             }
 
-            table {
-                font-size: 12px;
-            }
-
-            th, td {
-                padding: 7px;
-            }
+            table { font-size: 12px; }
+            th, td { padding: 7px; }
         }
     </style>
 </head>
@@ -317,16 +301,21 @@ def register():
     semester = request.form["semester"]
 
     conn = get_db()
+
     try:
         conn.execute("""
             INSERT INTO students
             (name, usn, email, department, semester)
             VALUES (?, ?, ?, ?, ?)
         """, (name, usn, email, department, semester))
+
         conn.commit()
         message = "Student registered successfully!"
-    except sqlite3.IntegrityError:
+
+    except psycopg2.IntegrityError:
+        conn.rollback()
         message = "This USN is already registered."
+
     finally:
         conn.close()
 
@@ -342,10 +331,15 @@ def register():
 @app.route("/students")
 def students():
     conn = get_db()
-    data = conn.execute("SELECT * FROM students").fetchall()
+
+    data = conn.execute(
+        "SELECT * FROM students ORDER BY id"
+    ).fetchall()
+
     conn.close()
 
     rows = ""
+
     for s in data:
         rows += f"""
         <tr>
@@ -396,13 +390,17 @@ def add_marks():
         return show_page("<h2>Marks must be between 0 and 100.</h2>")
 
     conn = get_db()
+
     student = conn.execute(
-        "SELECT * FROM students WHERE usn=?", (usn,)
+        "SELECT * FROM students WHERE usn=?",
+        (usn,)
     ).fetchone()
 
     if student is None:
         conn.close()
-        return show_page("<h2>Student USN not found. Register first.</h2>")
+        return show_page(
+            "<h2>Student USN not found. Register first.</h2>"
+        )
 
     conn.execute("""
         INSERT INTO marks (usn, subject, marks)
@@ -423,15 +421,19 @@ def add_marks():
 @app.route("/view_marks")
 def view_marks():
     conn = get_db()
+
     data = conn.execute("""
         SELECT marks.id, students.name, marks.usn,
                marks.subject, marks.marks
         FROM marks
         JOIN students ON marks.usn = students.usn
+        ORDER BY marks.id
     """).fetchall()
+
     conn.close()
 
     rows = ""
+
     for m in data:
         rows += f"""
         <tr>
@@ -446,8 +448,10 @@ def view_marks():
     return show_page(f"""
         <h2>Student Marks</h2>
         <table>
-        <tr><th>ID</th><th>Name</th><th>USN</th>
-        <th>Subject</th><th>Marks</th></tr>
+        <tr>
+            <th>ID</th><th>Name</th><th>USN</th>
+            <th>Subject</th><th>Marks</th>
+        </tr>
         {rows}
         </table>
     """)
@@ -476,16 +480,22 @@ def add_attendance():
     value = int(request.form["attendance"])
 
     if not 0 <= value <= 100:
-        return show_page("<h2>Attendance must be between 0 and 100.</h2>")
+        return show_page(
+            "<h2>Attendance must be between 0 and 100.</h2>"
+        )
 
     conn = get_db()
+
     student = conn.execute(
-        "SELECT * FROM students WHERE usn=?", (usn,)
+        "SELECT * FROM students WHERE usn=?",
+        (usn,)
     ).fetchone()
 
     if student is None:
         conn.close()
-        return show_page("<h2>Student USN not found. Register first.</h2>")
+        return show_page(
+            "<h2>Student USN not found. Register first.</h2>"
+        )
 
     conn.execute("""
         INSERT INTO attendance (usn, subject, attendance)
@@ -506,15 +516,19 @@ def add_attendance():
 @app.route("/view_attendance")
 def view_attendance():
     conn = get_db()
+
     data = conn.execute("""
         SELECT attendance.id, students.name, attendance.usn,
                attendance.subject, attendance.attendance
         FROM attendance
         JOIN students ON attendance.usn = students.usn
+        ORDER BY attendance.id
     """).fetchall()
+
     conn.close()
 
     rows = ""
+
     for a in data:
         rows += f"""
         <tr>
@@ -529,8 +543,10 @@ def view_attendance():
     return show_page(f"""
         <h2>Attendance Details</h2>
         <table>
-        <tr><th>ID</th><th>Name</th><th>USN</th>
-        <th>Subject</th><th>Attendance</th></tr>
+        <tr>
+            <th>ID</th><th>Name</th><th>USN</th>
+            <th>Subject</th><th>Attendance</th>
+        </tr>
         {rows}
         </table>
     """)
@@ -544,13 +560,15 @@ def performance():
         usn = request.form["usn"]
 
         conn = get_db()
+
         marks_data = conn.execute(
             "SELECT AVG(marks) AS avg_marks FROM marks WHERE usn=?",
             (usn,)
         ).fetchone()
 
         attendance_data = conn.execute(
-            "SELECT AVG(attendance) AS avg_attendance FROM attendance WHERE usn=?",
+            "SELECT AVG(attendance) AS avg_attendance "
+            "FROM attendance WHERE usn=?",
             (usn,)
         ).fetchone()
 
@@ -559,9 +577,10 @@ def performance():
         if marks_data["avg_marks"] is None:
             return show_page("<h2>No marks found for this USN.</h2>")
 
-        avg_marks = round(marks_data["avg_marks"], 2)
+        avg_marks = round(float(marks_data["avg_marks"]), 2)
+
         avg_attendance = round(
-            attendance_data["avg_attendance"] or 0, 2
+            float(attendance_data["avg_attendance"] or 0), 2
         )
 
         return show_page(f"""
@@ -588,22 +607,28 @@ def ai_prediction():
         usn = request.form["usn"]
 
         conn = get_db()
+
         marks_data = conn.execute(
             "SELECT AVG(marks) AS avg_marks FROM marks WHERE usn=?",
             (usn,)
         ).fetchone()
 
         attendance_data = conn.execute(
-            "SELECT AVG(attendance) AS avg_attendance FROM attendance WHERE usn=?",
+            "SELECT AVG(attendance) AS avg_attendance "
+            "FROM attendance WHERE usn=?",
             (usn,)
         ).fetchone()
+
         conn.close()
 
         if marks_data["avg_marks"] is None:
             return show_page("<h2>No marks found for this USN.</h2>")
 
-        avg_marks = marks_data["avg_marks"]
-        avg_attendance = attendance_data["avg_attendance"] or 0
+        avg_marks = float(marks_data["avg_marks"])
+
+        avg_attendance = float(
+            attendance_data["avg_attendance"] or 0
+        )
 
         # Demonstration model using sample training data
         X = [
@@ -611,6 +636,7 @@ def ai_prediction():
             [40, 45], [35, 50], [50, 40],
             [65, 70], [55, 60]
         ]
+
         y = [
             "Good Performance", "Good Performance",
             "Good Performance", "Needs Improvement",
@@ -621,7 +647,9 @@ def ai_prediction():
         model = DecisionTreeClassifier(random_state=42)
         model.fit(X, y)
 
-        prediction = model.predict([[avg_marks, avg_attendance]])[0]
+        prediction = model.predict(
+            [[avg_marks, avg_attendance]]
+        )[0]
 
         return show_page(f"""
             <h2>AI Performance Prediction</h2>
@@ -649,16 +677,16 @@ def dashboard():
     conn = get_db()
 
     students_count = conn.execute(
-        "SELECT COUNT(*) FROM students"
-    ).fetchone()[0]
+        "SELECT COUNT(*) AS total FROM students"
+    ).fetchone()["total"]
 
     marks_count = conn.execute(
-        "SELECT COUNT(*) FROM marks"
-    ).fetchone()[0]
+        "SELECT COUNT(*) AS total FROM marks"
+    ).fetchone()["total"]
 
     attendance_count = conn.execute(
-        "SELECT COUNT(*) FROM attendance"
-    ).fetchone()[0]
+        "SELECT COUNT(*) AS total FROM attendance"
+    ).fetchone()["total"]
 
     conn.close()
 
